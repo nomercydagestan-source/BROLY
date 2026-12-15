@@ -1,0 +1,208 @@
+# OS Cinema | In GitHub unter .github/workflows/os-cinema.yml speichern.
+name: OS Cinema - Daily Movies
+on:
+  schedule:
+    - cron: '0 18 * * *'
+      timezone: 'Europe/Vienna'
+  workflow_dispatch:
+    inputs:
+      preview_only:
+        description: 'Nur Vorschau im Log (kein Discord-Post)'
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: os-cinema-daily
+  cancel-in-progress: false
+jobs:
+  daily-movies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Repository laden
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Filme auswählen und veröffentlichen
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TMDB_READ_TOKEN: ${{ secrets.TMDB_READ_TOKEN }}
+          OMDB_API_KEY: ${{ secrets.OMDB_API_KEY }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PREVIEW_ONLY: ${{ inputs.preview_only }}
+        run: |
+          python3 - <<'PYTHON'
+          import json, os, random, re, subprocess, sys, time
+          from datetime import datetime
+          from pathlib import Path
+          from urllib.parse import urlencode, urlsplit
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError, URLError
+          from zoneinfo import ZoneInfo
+
+          HISTORY = Path('os-cinema-history.json')
+          GENRES = {28:'Action', 27:'Horror', 53:'Thriller', 878:'Science-Fiction', 35:'Komödie', 18:'Drama'}
+
+          class CinemaError(Exception): pass
+
+          def api_json(url, source, headers=None, payload=None):
+              # Never print URLs or server responses: they can contain credentials.
+              data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode('utf-8')
+              h = {'Accept':'application/json','User-Agent':'OS-Cinema/1.0'}
+              h.update(headers or {})
+              if data is not None: h['Content-Type'] = 'application/json'
+              attempts = 3 if data is None else 1  # Never retry an ambiguous Discord POST.
+              for i in range(attempts):
+                  try:
+                      with urlopen(Request(url, data=data, headers=h), timeout=15) as response:
+                          return json.load(response)
+                  except HTTPError as exc:
+                      if i+1 < attempts and exc.code in (429, 500, 502, 503, 504):
+                          time.sleep(2**(i+1)); continue
+                      raise CinemaError(f'{source}: HTTP {exc.code}. Zugangsdaten, Berechtigungen oder Dienst prüfen.') from None
+                  except (URLError, TimeoutError, ValueError, OSError):
+                      if i+1 < attempts: time.sleep(2**(i+1)); continue
+                      raise CinemaError(f'{source}: Netzwerkfehler oder ungültige Antwort.') from None
+
+
+          def tmdb(path, **params):
+              return api_json('https://api.themoviedb.org/3/'+path+'?'+urlencode(params), 'TMDB',
+                              {'Authorization':'Bearer '+os.environ['TMDB_READ_TOKEN'].strip()})
+
+
+          def omdb(imdb_id):
+              result=api_json('https://www.omdbapi.com/?'+urlencode({'apikey':os.environ['OMDB_API_KEY'].strip(),'i':imdb_id,'plot':'short'}),'OMDb')
+              if result.get('Response')=='False':
+                  error=str(result.get('Error','')).lower()
+                  if 'not found' in error or 'incorrect imdb' in error: return None
+                  raise CinemaError('OMDb meldet einen Fehler. API-Key und Tageslimit prüfen.')
+              return result
+
+
+          def load_history():
+              if not HISTORY.exists(): return {'version':1,'days':{}}
+              state=json.loads(HISTORY.read_text(encoding='utf-8'))
+              if state.get('version')!=1 or not isinstance(state.get('days'),dict):
+                  raise CinemaError('Historie ist ungültig. Nicht löschen; aus Git wiederherstellen.')
+              for date, entry in state['days'].items():
+                  if entry.get('status') not in ('reserved','sent') or len(entry.get('ids',[]))!=5 or not all(re.fullmatch(r'tt\d{7,}', x) for x in entry['ids']):
+                      raise CinemaError('Historie ist ungültig. Aus Git wiederherstellen.')
+              return state
+
+
+          def save_history(state, day, status):
+              HISTORY.write_text(json.dumps(state,indent=2,ensure_ascii=False)+'\n', encoding='utf-8')
+              for args in [['git','config','user.name','OS Cinema'],['git','config','user.email','41898282+github-actions[bot]@users.noreply.github.com'],['git','add',str(HISTORY)],['git','commit','-m',f'OS Cinema: {day} {status}'],['git','push','origin','HEAD']]:
+                  if subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+                      raise CinemaError('Historie konnte nicht auf GitHub gespeichert werden. Schreibrechte und Branch prüfen.')
+
+
+          def candidates(used, day):
+              # Vary discovery by genre; all selected films must pass actual IMDb rating validation.
+              options=dict(language='de-DE', include_adult='false', include_video='false', sort_by='vote_count.desc',
+                           **{'vote_count.gte':150,'vote_average.gte':5.5,'primary_release_date.lte':day})
+              genre_ids=list(GENRES); random.shuffle(genre_ids)
+              pages={}
+              inspected=set(); selected=[]; selected_ids=set(used)
+              # Up to 8 rounds; expand later if the popular movies were already recommended.
+              for round_no in range(8):
+                  for genre in genre_ids:
+                      if genre not in pages:
+                          first=tmdb('discover/movie',with_genres=genre,page=1,**options)
+                          max_page=min(500,int(first.get('total_pages',0)))
+                          available=list(range(2,max_page+1)); random.shuffle(available)
+                          # Start with more established movies, then use the full catalog.
+                          front=[p for p in available if p<=30]; back=[p for p in available if p>30]
+                          pages[genre]=(first, front[:3]+back+front[3:])
+                      first, todo=pages[genre]
+                      if round_no==0: result=first
+                      elif todo: result=tmdb('discover/movie',with_genres=genre,page=todo.pop(0),**options)
+                      else: continue
+                      movies=list(result.get('results',[])); random.shuffle(movies)
+                      for movie in movies:
+                          tid=movie.get('id')
+                          if not isinstance(tid,int) or tid in inspected or movie.get('adult') or not movie.get('poster_path'): continue
+                          if len(inspected)>=180: raise CinemaError('Nicht genug neue passende Filme im Suchbudget; keine Teilnachricht gesendet.')
+                          inspected.add(tid)
+                          details=tmdb(f'movie/{tid}',language='de-DE',append_to_response='external_ids')
+                          imdb_id=(details.get('external_ids') or {}).get('imdb_id') or details.get('imdb_id')
+                          if not isinstance(imdb_id,str) or not re.fullmatch(r'tt\d{7,}',imdb_id) or imdb_id in selected_ids: continue
+                          if details.get('adult') or not details.get('release_date') or details['release_date']>day: continue
+                          genres=[GENRES[g['id']] for g in details.get('genres',[]) if g.get('id') in GENRES]
+                          if not genres: continue
+                          rating=omdb(imdb_id)
+                          if not rating or rating.get('imdbID')!=imdb_id or rating.get('Type')!='movie': continue
+                          try: score=float(rating.get('imdbRating',''))
+                          except (ValueError,TypeError): continue
+                          if not 7.0<=score<=10.0: continue
+                          poster=details.get('poster_path') or movie.get('poster_path')
+                          if not isinstance(poster,str) or not re.fullmatch(r'/[A-Za-z0-9._-]+',poster): continue
+                          plot=(details.get('overview') or '').strip()
+                          if not plot:
+                              plot=(rating.get('Plot') or '').strip()
+                              if not plot or plot=='N/A': continue
+                              plot='(Englisch) '+plot
+                          title=(details.get('title') or rating.get('Title') or '').strip()
+                          if not title: continue
+                          selected.append({'id':imdb_id,'title':title,'year':details['release_date'][:4],
+                                           'score':score,'genres':genres,'plot':plot,'poster':'https://image.tmdb.org/t/p/w500'+poster})
+                          selected_ids.add(imdb_id)
+                          # One film per genre pass to promote variety.
+                          break
+                      if len(selected)==5: return selected
+              raise CinemaError('Keine fünf neuen passenden Filme gefunden; keine Teilnachricht gesendet.')
+
+
+          def make_payload(films, day):
+              embeds=[]
+              for i, f in enumerate(films,1):
+                  title=f'{i:02} ┃ {f["title"]} ({f["year"]})'[:256]
+                  embeds.append({'title':title,'url':f'https://www.imdb.com/title/{f["id"]}/',
+                      'description':f'⭐ **IMDb: {f["score"]:.1f}/10**\n**Genre:** '+', '.join(f['genres'])+'\n\n'+f['plot'][:680],
+                      'color':0x008CFF,'thumbnail':{'url':f['poster']},
+                      'footer':{'text':'OFFLINE SOCIETY ┃ CINEMA • TMDB / OMDb'}})
+              return {'username':'OS Cinema','content':f'**𝐎𝐒 ┃ 𝐃𝐀𝐈𝐋𝐘 𝐌𝐎𝐕𝐈𝐄𝐒** · {day[8:10]}.{day[5:7]}.{day[:4]}\nFünf Filmempfehlungen ab IMDb 7.0.\n-# Filmcover und Beschreibungen: [TMDB](https://www.themoviedb.org/). IMDb-Wertung via OMDb. This product uses the TMDB API but is not endorsed or certified by TMDB.',
+                      'embeds':embeds,'allowed_mentions':{'parse':[]}}
+
+
+          def main():
+              day=datetime.now(ZoneInfo('Europe/Vienna')).date().isoformat()
+              if os.environ.get('GITHUB_REF_NAME') != os.environ.get('DEFAULT_BRANCH'):
+                  raise CinemaError('Bitte Workflow nur auf dem Standard-Branch starten.')
+              for key in ('DISCORD_WEBHOOK_URL','TMDB_READ_TOKEN','OMDB_API_KEY'):
+                  if not os.environ.get(key,'').strip(): raise CinemaError(f'GitHub Secret fehlt: {key}')
+              webhook=os.environ['DISCORD_WEBHOOK_URL'].strip()
+              parts=urlsplit(webhook)
+              if parts.scheme!='https' or parts.netloc!='discord.com' or parts.query or parts.fragment or not re.fullmatch(r'/api(?:/v\d+)?/webhooks/\d+/[A-Za-z0-9._-]+',parts.path):
+                  raise CinemaError('Ungültige Discord-Webhook-URL. Vollständigen Original-Link ohne Zusätze verwenden.')
+              state=load_history()
+              if day in state['days']:
+                  if state['days'][day]['status']=='reserved': raise CinemaError('Heutige Filme sind bereits reserviert; Versandstatus unklar. Discord kontrollieren. Kein automatischer Neuversand.')
+                  print('Heute bereits gesendet. Keine weiteren Empfehlungen.'); return
+              used={x for entry in state['days'].values() for x in entry['ids']}
+              films=candidates(used,day)
+              assert len(films)==5 and len({f['id'] for f in films})==5 and not used.intersection(f['id'] for f in films)
+              payload=make_payload(films,day)
+              # Discord limit: 6000 characters across all embed text fields.
+              count=sum(len(e['title'])+len(e['description'])+len(e['footer']['text']) for e in payload['embeds'])
+              if count>5900: raise CinemaError('Embed zu lang; nicht gesendet.')
+              if os.environ.get('PREVIEW_ONLY')=='true':
+                  print('Vorschau ohne Discord-Post und ohne Änderung der Historie:')
+                  for f in films: print(f'{f["title"]} ({f["year"]}) – IMDb {f["score"]:.1f}')
+                  return
+              # Persist IDs before sending: avoids reposts even if runner crashes after posting.
+              state['days'][day]={'status':'reserved','ids':[f['id'] for f in films]}
+              save_history(state,day,'reserved')
+              message=api_json(webhook+'?wait=true','Discord',payload=payload)
+              if not isinstance(message,dict) or not message.get('id'):
+                  raise CinemaError('Discord-Versandstatus unklar. Reservierung bleibt bestehen.')
+              state['days'][day]['status']='sent'; state['days'][day]['message_id']=str(message['id'])
+              save_history(state,day,'sent')
+              print('Fertig: fünf neue Filme veröffentlicht und gespeichert.')
+
+          if __name__=='__main__':
+              try: main()
+              except CinemaError as exc: print('FEHLER: '+str(exc),file=sys.stderr); sys.exit(1)
+              except Exception as exc: print('FEHLER: '+type(exc).__name__+' (Details aus Sicherheitsgründen nicht ausgegeben).',file=sys.stderr); sys.exit(1)
+          PYTHON
